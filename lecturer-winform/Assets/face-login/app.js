@@ -150,7 +150,7 @@ async function initCamera(deviceId = null) {
     cameras = devs.filter((d) => d.kind === 'videoinput')
 
     videoEl.srcObject = stream
-    await videoEl.play().catch(() => {})
+    await videoEl.play().catch(() => { })
     camStatusPill.classList.add('ready')
     camStatusText.textContent = 'CAMERA SẴN SÀNG'
     recLabel.textContent = `REC CAM_0${activeCamIdx + 1} · 1080P · 30FPS`
@@ -174,43 +174,193 @@ function scheduleScan(delay = 280) {
   }
 }
 
-const prepCanvas = document.createElement('canvas')
-const prepCtx = prepCanvas.getContext('2d', { willReadFrequently: true })
+const rawCanvas = document.createElement('canvas')
+const rawCtx = rawCanvas.getContext('2d', { willReadFrequently: true })
+const inferCanvas = document.createElement('canvas')
+const inferCtx = inferCanvas.getContext('2d', { willReadFrequently: true })
+const cropCanvas = document.createElement('canvas')
+cropCanvas.width = 150
+cropCanvas.height = 150
+const cropCtx = cropCanvas.getContext('2d')
 
-function prepareFrameForDetection() {
+function measureRoiStats(data, w, h) {
+  const roiX0 = Math.floor(w * 0.32)
+  const roiX1 = Math.floor(w * 0.68)
+  const roiY0 = Math.floor(h * 0.18)
+  const roiY1 = Math.floor(h * 0.74)
+
+  const hist = new Uint32Array(256)
+  let lumaSum = 0
+  let gradSum = 0
+  let roiSamples = 0
+  const stride = w * 4
+
+  for (let y = roiY0; y < roiY1; y += 2) {
+    for (let x = roiX0; x < roiX1; x += 2) {
+      const idx = y * stride + x * 4
+      const luma = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8
+      hist[luma]++
+      lumaSum += luma
+
+      const idxR = idx + 4
+      const lumaR = (data[idxR] * 77 + data[idxR + 1] * 150 + data[idxR + 2] * 29) >> 8
+      const idxD = idx + stride
+      const lumaD = (data[idxD] * 77 + data[idxD + 1] * 150 + data[idxD + 2] * 29) >> 8
+      gradSum += Math.abs(luma - lumaR) + Math.abs(luma - lumaD)
+      roiSamples++
+    }
+  }
+
+  return {
+    hist,
+    roiSamples,
+    avgBrightness: roiSamples > 0 ? lumaSum / roiSamples : 0,
+    avgGradient: roiSamples > 0 ? gradSum / roiSamples : 0
+  }
+}
+
+function findPercentile(hist, targetCount) {
+  let cum = 0
+  for (let i = 0; i < 256; i++) {
+    cum += hist[i]
+    if (cum >= targetCount) return i
+  }
+  return 255
+}
+
+function buildEnhancedPass(rawPixels, w, h, stats, { lowPct, highPct, gamma, sharpenAmount }) {
+  if (inferCanvas.width !== w || inferCanvas.height !== h) {
+    inferCanvas.width = w
+    inferCanvas.height = h
+  }
+  const outImg = inferCtx.createImageData(w, h)
+  const out = outImg.data
+
+  const minP = findPercentile(stats.hist, Math.floor(stats.roiSamples * lowPct))
+  const maxP = findPercentile(stats.hist, Math.floor(stats.roiSamples * highPct))
+  const invSpan = 1 / Math.max(18, maxP - minP)
+
+  const lut = new Uint8Array(256)
+  for (let i = 0; i < 256; i++) {
+    const norm = Math.min(1, Math.max(0, (i - minP) * invSpan))
+    lut[i] = Math.round(Math.pow(norm, gamma) * 255)
+  }
+
+  const totalPixels = w * h
+  const applySharpen = sharpenAmount > 0 && stats.avgGradient < 18
+  const lumaBuf = applySharpen ? new Uint8Array(totalPixels) : null
+
+  for (let p = 0, idx = 0; p < totalPixels; p++, idx += 4) {
+    const r = lut[rawPixels[idx]]
+    const g = lut[rawPixels[idx + 1]]
+    const b = lut[rawPixels[idx + 2]]
+    out[idx] = r
+    out[idx + 1] = g
+    out[idx + 2] = b
+    out[idx + 3] = 255
+    if (lumaBuf) {
+      lumaBuf[p] = (r * 77 + g * 150 + b * 29) >> 8
+    }
+  }
+
+  if (lumaBuf) {
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w
+      for (let x = 1; x < w - 1; x++) {
+        const p = row + x
+        const blur = (lumaBuf[p - w] + lumaBuf[p + w] + lumaBuf[p - 1] + lumaBuf[p + 1]) >> 2
+        const diff = ((lumaBuf[p] - blur) * sharpenAmount) | 0
+        if (diff === 0) continue
+        const idx = p * 4
+        out[idx] = Math.min(255, Math.max(0, out[idx] + diff))
+        out[idx + 1] = Math.min(255, Math.max(0, out[idx + 1] + diff))
+        out[idx + 2] = Math.min(255, Math.max(0, out[idx + 2] + diff))
+      }
+    }
+  }
+
+  inferCtx.putImageData(outImg, 0, 0)
+  return inferCanvas
+}
+
+function getBoxFromLandmarks(landmarks, width, height) {
+  const pts = landmarks.positions || []
+  let minX = width
+  let minY = height
+  let maxX = 0
+  let maxY = 0
+  for (const pt of pts) {
+    if (pt.x < minX) minX = pt.x
+    if (pt.y < minY) minY = pt.y
+    if (pt.x > maxX) maxX = pt.x
+    if (pt.y > maxY) maxY = pt.y
+  }
+  const padW = (maxX - minX) * 0.14
+  const padH = (maxY - minY) * 0.14
+  const x0 = Math.max(0, minX - padW)
+  const y0 = Math.max(0, minY - padH)
+  const x1 = Math.min(width, maxX + padW)
+  const y1 = Math.min(height, maxY + padH)
+  return {
+    x: x0,
+    y: y0,
+    width: Math.max(10, x1 - x0),
+    height: Math.max(10, y1 - y0)
+  }
+}
+
+async function computeWebCompatibleDescriptor(sourceCanvas, landmarks) {
+  const box = getBoxFromLandmarks(landmarks, sourceCanvas.width, sourceCanvas.height)
+  const cx = box.x + box.width / 2
+  const cy = box.y + box.height / 2
+  const side = Math.max(box.width, box.height) * 1.15
+  const sx = Math.max(0, Math.min(sourceCanvas.width - side, cx - side / 2))
+  const sy = Math.max(0, Math.min(sourceCanvas.height - side, cy - side / 2))
+  const sw = Math.min(side, sourceCanvas.width - sx)
+  const sh = Math.min(side, sourceCanvas.height - sy)
+
+  cropCtx.clearRect(0, 0, 150, 150)
+  cropCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 150, 150)
+  const vec = await window.faceapi.computeFaceDescriptor(cropCanvas)
+  return vec ? Array.from(vec) : null
+}
+
+async function detectWithBacklitFallback() {
   const vw = videoEl.videoWidth || 640
   const vh = videoEl.videoHeight || 480
-  const tw = 416
-  const th = Math.max(240, Math.round((vh / vw) * tw))
-  if (prepCanvas.width !== tw || prepCanvas.height !== th) {
-    prepCanvas.width = tw
-    prepCanvas.height = th
+  const scale = Math.min(1, 320 / vw)
+  const w = Math.max(160, Math.round(vw * scale))
+  const h = Math.max(120, Math.round(vh * scale))
+
+  if (rawCanvas.width !== w || rawCanvas.height !== h) {
+    rawCanvas.width = w
+    rawCanvas.height = h
+  }
+  rawCtx.drawImage(videoEl, 0, 0, w, h)
+  const rawPixels = rawCtx.getImageData(0, 0, w, h).data
+  const stats = measureRoiStats(rawPixels, w, h)
+
+  const opts = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.2 })
+  const pass1Gamma = stats.avgBrightness < 110 ? 0.72 : 0.88
+  let canvas = buildEnhancedPass(rawPixels, w, h, stats, {
+    lowPct: 0.02,
+    highPct: 0.86,
+    gamma: pass1Gamma,
+    sharpenAmount: 0.7
+  })
+  let det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks()
+
+  if (!det) {
+    canvas = buildEnhancedPass(rawPixels, w, h, stats, {
+      lowPct: 0.01,
+      highPct: 0.72,
+      gamma: 0.62,
+      sharpenAmount: 1.15
+    })
+    det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks()
   }
 
-  prepCtx.filter = 'none'
-  prepCtx.drawImage(videoEl, 0, 0, tw, th)
-
-  // Measure center ROI brightness so backlit faces get automatic boost
-  const roiW = Math.floor(tw * 0.4)
-  const roiH = Math.floor(th * 0.5)
-  const roiX = Math.floor((tw - roiW) / 2)
-  const roiY = Math.floor((th - roiH) / 2)
-  const data = prepCtx.getImageData(roiX, roiY, roiW, roiH).data
-  let lumaSum = 0
-  let count = 0
-  for (let i = 0; i < data.length; i += 16) {
-    lumaSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
-    count++
-  }
-  const avgLuma = lumaSum / Math.max(1, count)
-
-  if (avgLuma < 115) {
-    const boost = Math.min(2.1, Math.max(1.25, 130 / Math.max(35, avgLuma)))
-    prepCtx.filter = `brightness(${boost.toFixed(2)}) contrast(1.28)`
-    prepCtx.drawImage(videoEl, 0, 0, tw, th)
-    prepCtx.filter = 'none'
-  }
-  return { tw, th }
+  return { det, canvas, tw: w, th: h }
 }
 
 async function runFrameCheck() {
@@ -220,11 +370,7 @@ async function runFrameCheck() {
   }
 
   try {
-    const { tw, th } = prepareFrameForDetection()
-    const det = await window.faceapi
-      .detectSingleFace(prepCanvas, new window.faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.2 }))
-      .withFaceLandmarks()
-      .withFaceDescriptor()
+    const { det, canvas, tw, th } = await detectWithBacklitFallback()
 
     if (!det) {
       drawLandmarks(null)
@@ -251,9 +397,15 @@ async function runFrameCheck() {
     accBar.style.width = '94%'
     statusPrompt.textContent = 'Đang đối chiếu khuôn mặt với dữ liệu hệ thống...'
 
+    const descriptor = await computeWebCompatibleDescriptor(canvas, det.landmarks)
+    if (!descriptor) {
+      scheduleScan(250)
+      return
+    }
+
     waitingBackend = true
     lastT0 = performance.now()
-    sendAction('face_login_submit', { descriptor: Array.from(det.descriptor) })
+    sendAction('face_login_submit', { descriptor })
   } catch {
     scheduleScan(350)
   }

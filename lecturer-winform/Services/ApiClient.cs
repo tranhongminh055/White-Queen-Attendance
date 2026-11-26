@@ -152,14 +152,51 @@ public sealed class ApiClient
 
             if (!matched || !root.TryGetProperty("account", out var accEl))
             {
+                // Diagnostic check: see if face belongs to a Student account so we can show a clear message
+                try
+                {
+                    var anyResp = await _http.PostAsJsonAsync("/api/auth/face-login", new
+                    {
+                        descriptor,
+                        maxDistance
+                    });
+                    var anyJson = await anyResp.Content.ReadAsStringAsync();
+                    using var anyDoc = JsonDocument.Parse(anyJson);
+                    var anyRoot = anyDoc.RootElement;
+                    if (anyRoot.TryGetProperty("matched", out var amEl) && amEl.GetBoolean()
+                        && anyRoot.TryGetProperty("account", out var anyAcc))
+                    {
+                        var stuName = anyAcc.TryGetProperty("fullName", out var snEl) ? snEl.GetString() ?? string.Empty : string.Empty;
+                        var stuId = anyAcc.TryGetProperty("id", out var siEl) ? siEl.GetString() ?? string.Empty : string.Empty;
+                        var stuRole = anyAcc.TryGetProperty("role", out var srEl) ? srEl.GetString() ?? "student" : "student";
+                        double? stuDist = anyRoot.TryGetProperty("distance", out var sdEl) && sdEl.ValueKind == JsonValueKind.Number
+                            ? sdEl.GetDouble()
+                            : distance;
+                        if (!string.Equals(stuRole, "lecturer", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return new FaceLoginResult
+                            {
+                                Matched = false,
+                                HasEnrolled = true,
+                                Distance = stuDist,
+                                Message = $"Khuôn mặt khớp sinh viên {stuName} ({stuId}). Phần mềm Desktop chỉ dành cho Giảng viên."
+                            };
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall back to default message
+                }
+
                 return new FaceLoginResult
                 {
                     Matched = false,
                     HasEnrolled = hasEnrolled,
                     Distance = distance,
                     Message = hasEnrolled
-                        ? "Chưa khớp dữ liệu khuôn mặt — giữ yên khuôn mặt & đủ sáng."
-                        : "Chưa có dữ liệu khuôn mặt nào được đăng ký trên hệ thống."
+                        ? "Chưa khớp dữ liệu khuôn mặt Giảng viên — giữ yên khuôn mặt & đủ sáng."
+                        : "Chưa có dữ liệu khuôn mặt Giảng viên nào được đăng ký trên hệ thống."
                 };
             }
 

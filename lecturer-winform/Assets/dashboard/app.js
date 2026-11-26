@@ -2245,40 +2245,135 @@
     }
   }
 
+  const attRawCanvas = document.createElement('canvas');
+  const attRawCtx = attRawCanvas.getContext('2d', { willReadFrequently: true });
   const attPrepCanvas = document.createElement('canvas');
   const attPrepCtx = attPrepCanvas.getContext('2d', { willReadFrequently: true });
+  const attCropCanvas = document.createElement('canvas');
+  attCropCanvas.width = 150;
+  attCropCanvas.height = 150;
+  const attCropCtx = attCropCanvas.getContext('2d');
 
-  function prepareAttendanceFrame(video) {
-    const vw = video.videoWidth || 640;
-    const vh = video.videoHeight || 480;
-    const tw = Math.min(640, vw);
-    const th = Math.round((vh / vw) * tw);
-    if (attPrepCanvas.width !== tw || attPrepCanvas.height !== th) {
-      attPrepCanvas.width = tw;
-      attPrepCanvas.height = th;
-    }
-    attPrepCtx.filter = 'none';
-    attPrepCtx.drawImage(video, 0, 0, tw, th);
-
-    const roiW = Math.floor(tw * 0.45);
-    const roiH = Math.floor(th * 0.55);
-    const roiX = Math.floor((tw - roiW) / 2);
-    const roiY = Math.floor((th - roiH) / 2);
-    const data = attPrepCtx.getImageData(roiX, roiY, roiW, roiH).data;
+  function attMeasureRoiStats(data, w, h) {
+    const roiX0 = Math.floor(w * 0.25);
+    const roiX1 = Math.floor(w * 0.75);
+    const roiY0 = Math.floor(h * 0.15);
+    const roiY1 = Math.floor(h * 0.80);
+    const hist = new Uint32Array(256);
     let lumaSum = 0;
-    let count = 0;
-    for (let i = 0; i < data.length; i += 16) {
-      lumaSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      count++;
+    let gradSum = 0;
+    let roiSamples = 0;
+    const stride = w * 4;
+    for (let y = roiY0; y < roiY1; y += 2) {
+      for (let x = roiX0; x < roiX1; x += 2) {
+        const idx = y * stride + x * 4;
+        const luma = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+        hist[luma]++;
+        lumaSum += luma;
+        const idxR = idx + 4;
+        const lumaR = (data[idxR] * 77 + data[idxR + 1] * 150 + data[idxR + 2] * 29) >> 8;
+        const idxD = idx + stride;
+        const lumaD = (data[idxD] * 77 + data[idxD + 1] * 150 + data[idxD + 2] * 29) >> 8;
+        gradSum += Math.abs(luma - lumaR) + Math.abs(luma - lumaD);
+        roiSamples++;
+      }
     }
-    const avgLuma = lumaSum / Math.max(1, count);
-    if (avgLuma < 120) {
-      const boost = Math.min(2.2, Math.max(1.25, 135 / Math.max(35, avgLuma)));
-      attPrepCtx.filter = `brightness(${boost.toFixed(2)}) contrast(1.28)`;
-      attPrepCtx.drawImage(video, 0, 0, tw, th);
-      attPrepCtx.filter = 'none';
+    return {
+      hist,
+      roiSamples,
+      avgBrightness: roiSamples > 0 ? lumaSum / roiSamples : 0,
+      avgGradient: roiSamples > 0 ? gradSum / roiSamples : 0,
+    };
+  }
+
+  function attFindPercentile(hist, targetCount) {
+    let cum = 0;
+    for (let i = 0; i < 256; i++) {
+      cum += hist[i];
+      if (cum >= targetCount) return i;
     }
-    return { tw, th };
+    return 255;
+  }
+
+  function attBuildEnhancedPass(rawPixels, w, h, stats, { lowPct, highPct, gamma, sharpenAmount }) {
+    if (attPrepCanvas.width !== w || attPrepCanvas.height !== h) {
+      attPrepCanvas.width = w;
+      attPrepCanvas.height = h;
+    }
+    const outImg = attPrepCtx.createImageData(w, h);
+    const out = outImg.data;
+    const minP = attFindPercentile(stats.hist, Math.floor(stats.roiSamples * lowPct));
+    const maxP = attFindPercentile(stats.hist, Math.floor(stats.roiSamples * highPct));
+    const invSpan = 1 / Math.max(18, maxP - minP);
+    const lut = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const norm = Math.min(1, Math.max(0, (i - minP) * invSpan));
+      lut[i] = Math.round(Math.pow(norm, gamma) * 255);
+    }
+    const totalPixels = w * h;
+    const applySharpen = sharpenAmount > 0 && stats.avgGradient < 18;
+    const lumaBuf = applySharpen ? new Uint8Array(totalPixels) : null;
+    for (let p = 0, idx = 0; p < totalPixels; p++, idx += 4) {
+      const r = lut[rawPixels[idx]];
+      const g = lut[rawPixels[idx + 1]];
+      const b = lut[rawPixels[idx + 2]];
+      out[idx] = r;
+      out[idx + 1] = g;
+      out[idx + 2] = b;
+      out[idx + 3] = 255;
+      if (lumaBuf) lumaBuf[p] = (r * 77 + g * 150 + b * 29) >> 8;
+    }
+    if (lumaBuf) {
+      for (let y = 1; y < h - 1; y++) {
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const p = row + x;
+          const blur = (lumaBuf[p - w] + lumaBuf[p + w] + lumaBuf[p - 1] + lumaBuf[p + 1]) >> 2;
+          const diff = ((lumaBuf[p] - blur) * sharpenAmount) | 0;
+          if (diff === 0) continue;
+          const idx = p * 4;
+          out[idx] = Math.min(255, Math.max(0, out[idx] + diff));
+          out[idx + 1] = Math.min(255, Math.max(0, out[idx + 1] + diff));
+          out[idx + 2] = Math.min(255, Math.max(0, out[idx + 2] + diff));
+        }
+      }
+    }
+    attPrepCtx.putImageData(outImg, 0, 0);
+    return attPrepCanvas;
+  }
+
+  async function attComputeWebCompatibleDescriptor(sourceCanvas, landmarks) {
+    const pts = landmarks?.positions || [];
+    if (!pts.length) return null;
+    let minX = sourceCanvas.width;
+    let minY = sourceCanvas.height;
+    let maxX = 0;
+    let maxY = 0;
+    for (const pt of pts) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const padW = (maxX - minX) * 0.14;
+    const padH = (maxY - minY) * 0.14;
+    const x0 = Math.max(0, minX - padW);
+    const y0 = Math.max(0, minY - padH);
+    const x1 = Math.min(sourceCanvas.width, maxX + padW);
+    const y1 = Math.min(sourceCanvas.height, maxY + padH);
+    const bw = Math.max(10, x1 - x0);
+    const bh = Math.max(10, y1 - y0);
+    const cx = x0 + bw / 2;
+    const cy = y0 + bh / 2;
+    const side = Math.max(bw, bh) * 1.15;
+    const sx = Math.max(0, Math.min(sourceCanvas.width - side, cx - side / 2));
+    const sy = Math.max(0, Math.min(sourceCanvas.height - side, cy - side / 2));
+    const sw = Math.min(side, sourceCanvas.width - sx);
+    const sh = Math.min(side, sourceCanvas.height - sy);
+
+    attCropCtx.clearRect(0, 0, 150, 150);
+    attCropCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 150, 150);
+    return await faceapi.computeFaceDescriptor(attCropCanvas);
   }
 
   let isScanningFrame = false;
@@ -2291,15 +2386,41 @@
     isScanningFrame = true;
     const t0 = performance.now();
     try {
-      const { tw, th } = prepareAttendanceFrame(video);
+      const vw = video.videoWidth || 640;
+      const vh = video.videoHeight || 480;
+      const tw = Math.min(480, vw);
+      const th = Math.round((vh / vw) * tw);
+      if (attRawCanvas.width !== tw || attRawCanvas.height !== th) {
+        attRawCanvas.width = tw;
+        attRawCanvas.height = th;
+      }
+      attRawCtx.drawImage(video, 0, 0, tw, th);
+      const rawPixels = attRawCtx.getImageData(0, 0, tw, th).data;
+      const stats = attMeasureRoiStats(rawPixels, tw, th);
+
+      const pass1Gamma = stats.avgBrightness < 110 ? 0.72 : 0.88;
+      let enhancedCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
+        lowPct: 0.02,
+        highPct: 0.86,
+        gamma: pass1Gamma,
+        sharpenAmount: 0.7,
+      });
+      const detOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.2 });
+      let detections = await faceapi.detectAllFaces(enhancedCanvas, detOpts).withFaceLandmarks();
+      if (!detections.length) {
+        enhancedCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
+          lowPct: 0.01,
+          highPct: 0.72,
+          gamma: 0.62,
+          sharpenAmount: 1.15,
+        });
+        detections = await faceapi.detectAllFaces(enhancedCanvas, detOpts).withFaceLandmarks();
+      }
+
       if (canvas.width !== tw || canvas.height !== th) {
         canvas.width = tw;
         canvas.height = th;
       }
-      const detections = await faceapi
-        .detectAllFaces(attPrepCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.2 }))
-        .withFaceLandmarks()
-        .withFaceDescriptors();
 
       const ctx = canvas.getContext('2d');
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -2314,7 +2435,9 @@
           drawHudFaceBox(ctx, box, 'scanning', 'Đang quét...', 'CHƯA CÓ DỮ LIỆU KHUÔN MẶT');
           continue;
         }
-        const match = attState.faceMatcher.findBestMatch(det.descriptor);
+        const descriptor = await attComputeWebCompatibleDescriptor(enhancedCanvas, det.landmarks);
+        if (!descriptor) continue;
+        const match = attState.faceMatcher.findBestMatch(descriptor);
         if (match.label === 'unknown') {
           drawHudFaceBox(ctx, box, 'unknown', 'Chưa rõ', `ĐỘ KHỚP THẤP · ${Math.round((1 - match.distance) * 100)}%`);
         } else {
@@ -2545,7 +2668,7 @@
           avatar: item.avatar,
         });
       });
-      attState.faceMatcher = labeled.length ? new faceapi.FaceMatcher(labeled, 0.58) : null;
+      attState.faceMatcher = labeled.length ? new faceapi.FaceMatcher(labeled, 0.62) : null;
     } else {
       attState.faceMatcher = null;
     }
