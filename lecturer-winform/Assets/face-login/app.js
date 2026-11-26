@@ -295,6 +295,10 @@ function getBoxFromLandmarks(landmarks, width, height) {
     if (pt.x > maxX) maxX = pt.x
     if (pt.y > maxY) maxY = pt.y
   }
+  // 68-point landmarks stop at eyebrows; lift top edge by ~42% of face height to match MediaPipe 468 forehead
+  const foreheadLift = (maxY - minY) * 0.42
+  minY = Math.max(0, minY - foreheadLift)
+
   const padW = (maxX - minX) * 0.14
   const padH = (maxY - minY) * 0.14
   const x0 = Math.max(0, minX - padW)

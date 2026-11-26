@@ -1830,6 +1830,49 @@ def get_attendance_session_detail(session_id: str):
         conn.close()
 
 
+@app.delete("/api/attendance/sessions/{session_id}")
+def delete_attendance_session(session_id: str):
+    sid = session_id.strip()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT Id, ClassId, SessionDate FROM AttendanceSessions WHERE Id = ?",
+            (sid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Không tìm thấy buổi điểm danh để xóa.")
+
+        class_id, session_date = row[1], row[2]
+        cur.execute("DELETE FROM AttendanceSessions WHERE Id = ?", (sid,))
+
+        # Clean up daily attendance logs if no other session remains for this class on that date
+        cur.execute(
+            "SELECT COUNT(*) FROM AttendanceSessions WHERE UPPER(ClassId) = UPPER(?) AND SessionDate = ?",
+            (class_id, session_date),
+        )
+        remaining = cur.fetchone()
+        if not remaining or int(remaining[0] or 0) == 0:
+            cur.execute(
+                "DELETE FROM AttendanceLogs WHERE UPPER(ClassId) = UPPER(?) AND ScannedDate = ?",
+                (class_id, session_date),
+            )
+
+        conn.commit()
+        return {"success": True, "deletedId": sid}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Delete session error ({type(exc).__name__}): {exc}",
+        )
+    finally:
+        conn.close()
+
+
 @app.delete("/api/attendance")
 def clear_attendance():
     conn = get_connection()

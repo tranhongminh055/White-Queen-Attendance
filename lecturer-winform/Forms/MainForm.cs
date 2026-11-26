@@ -48,7 +48,8 @@ public sealed class MainForm : Form
                 "WhiteQueenLecturer",
                 "WebView2"
             );
-            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+            var envOptions = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+            var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
             await _webView.EnsureCoreWebView2Async(env);
 
             var assetsPath = Path.Combine(AppContext.BaseDirectory, "Assets");
@@ -120,7 +121,7 @@ public sealed class MainForm : Form
                         desc = descEl.EnumerateArray().Select(x => x.GetDouble()).ToArray();
                     }
 
-                    var faceResult = await _apiClient.FaceLoginLecturerAsync(desc, 0.62);
+                    var faceResult = await _apiClient.FaceLoginLecturerAsync(desc, 0.50);
                     if (faceResult.Matched && faceResult.Account is not null)
                     {
                         _currentLecturer = faceResult.Account;
@@ -320,6 +321,15 @@ public sealed class MainForm : Form
                         var (ok, respJson) = await _apiClient.GetAttendanceSessionDetailRawAsync(sessionId);
                         var payload = $"{{\"ok\":{(ok ? "true" : "false")},\"sessionId\":{JsonSerializer.Serialize(sessionId)},\"data\":{respJson}}}";
                         await _webView.CoreWebView2.ExecuteScriptAsync($"window.onHistorySessionDetail && window.onHistorySessionDetail({payload})");
+                        break;
+                    }
+
+                case "history_session_delete":
+                    {
+                        var sessionId = doc.RootElement.TryGetProperty("sessionId", out var sEl) ? sEl.GetString() ?? string.Empty : string.Empty;
+                        var (ok, respJson) = await _apiClient.DeleteAttendanceSessionRawAsync(sessionId);
+                        var payload = $"{{\"ok\":{(ok ? "true" : "false")},\"sessionId\":{JsonSerializer.Serialize(sessionId)},\"data\":{respJson}}}";
+                        await _webView.CoreWebView2.ExecuteScriptAsync($"window.onHistorySessionDeleted && window.onHistorySessionDeleted({payload})");
                         break;
                     }
 

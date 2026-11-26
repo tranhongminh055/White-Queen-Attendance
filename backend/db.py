@@ -85,8 +85,8 @@ def _qmark_to_pyformat(sql: str) -> str:
 
 
 if DB_ENGINE == "postgresql":
-    import psycopg
-    from psycopg_pool import ConnectionPool
+    import psycopg  # type: ignore[import-not-found]
+    from psycopg_pool import ConnectionPool  # type: ignore[import-not-found]
 
     IntegrityError: tuple[type[Exception], ...] = (psycopg.IntegrityError,)
     _parsed_pg = urlparse(DATABASE_URL)
@@ -213,7 +213,7 @@ if DB_ENGINE == "postgresql":
             conn.close()
 
 else:
-    import pyodbc
+    import pyodbc  # type: ignore[import-not-found]
 
     IntegrityError = (pyodbc.IntegrityError,)
     DB_DISPLAY_HOST = SQLSERVER_HOST

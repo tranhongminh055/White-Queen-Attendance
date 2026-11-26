@@ -445,7 +445,18 @@
                 <span>BUỔI ${numStr}</span>
                 ${latestTag}
               </div>
-              <div class="hs-session-time">${escapeHtml(formatDateVi(s.sessionDate))} · ${escapeHtml(s.startedAt || '')} - ${escapeHtml(s.endedAt || '')}</div>
+              <div class="hs-card-head-right">
+                <div class="hs-session-time">${escapeHtml(formatDateVi(s.sessionDate))} · ${escapeHtml(s.startedAt || '')} - ${escapeHtml(s.endedAt || '')}</div>
+                <button type="button" class="hs-delete-btn" data-hs-delete="${escapeHtml(s.id)}" data-hs-label="Buổi #${numStr} (${escapeHtml(formatDateVi(s.sessionDate))})" title="Xóa dữ liệu buổi điểm danh này" aria-label="Xóa buổi điểm danh">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"></polyline>
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                    <path d="M10 11v6"></path>
+                    <path d="M14 11v6"></path>
+                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+                  </svg>
+                </button>
+              </div>
             </div>
 
             <h3 class="hs-session-title">Buổi điểm danh #${numStr}</h3>
@@ -474,6 +485,19 @@
       })
       .join('');
 
+    grid.querySelectorAll('[data-hs-delete]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sid = btn.getAttribute('data-hs-delete');
+        const label = btn.getAttribute('data-hs-label') || 'buổi điểm danh này';
+        if (!sid) return;
+        if (!window.confirm(`Bạn có chắc muốn xóa vĩnh viễn dữ liệu điểm danh của ${label}?`)) return;
+        btn.disabled = true;
+        btn.style.opacity = '0.45';
+        postMsg({ action: 'history_session_delete', sessionId: sid });
+      });
+    });
+
     grid.querySelectorAll('[data-hs-session]').forEach((card) => {
       card.addEventListener('click', () => {
         const sid = card.getAttribute('data-hs-session');
@@ -485,6 +509,23 @@
       });
     });
   }
+
+  window.onHistorySessionDeleted = function (res) {
+    if (!res || !res.ok || !res.data?.success) {
+      const detail = res?.data?.detail ? ` (${res.data.detail})` : '';
+      showToast(`Không thể xóa buổi điểm danh${detail}.`, 'error');
+      renderHistorySessions();
+      return;
+    }
+    const deletedId = res.sessionId || res.data?.deletedId;
+    if (deletedId) {
+      attendanceSessions = (attendanceSessions || []).filter((s) => s.id !== deletedId);
+      if (selectedSessionId === deletedId) selectedSessionId = null;
+    }
+    showToast('Đã xóa dữ liệu buổi điểm danh!');
+    renderHistorySessions();
+    postMsg({ action: 'dashboard_load_data' });
+  };
 
   document.getElementById('btnBackToHistoryClasses')?.addEventListener('click', () => switchView('history'));
   document.getElementById('btnStep1Back')?.addEventListener('click', () => switchView('history'));
@@ -2355,6 +2396,10 @@
       if (pt.x > maxX) maxX = pt.x;
       if (pt.y > maxY) maxY = pt.y;
     }
+    // 68-point landmarks stop at eyebrows; lift top edge by ~42% of face height to match MediaPipe 468 forehead
+    const foreheadLift = (maxY - minY) * 0.42;
+    minY = Math.max(0, minY - foreheadLift);
+
     const padW = (maxX - minX) * 0.14;
     const padH = (maxY - minY) * 0.14;
     const x0 = Math.max(0, minX - padW);
@@ -2374,6 +2419,37 @@
     attCropCtx.clearRect(0, 0, 150, 150);
     attCropCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 150, 150);
     return await faceapi.computeFaceDescriptor(attCropCanvas);
+  }
+
+  const ATT_MAX_FACE_DISTANCE = 0.48;
+  const ATT_CONFIRM_STREAK = 2;
+  const attMatchStreaks = new Map();
+
+  function findBestMinDistanceMatch(liveDescriptor) {
+    const list = attState.enrolledFaces || [];
+    let bestStudent = null;
+    let bestDist = Infinity;
+    for (const item of list) {
+      let studentMin = Infinity;
+      for (const storedVec of item.descriptors) {
+        const d = faceapi.euclideanDistance(liveDescriptor, storedVec);
+        if (d < studentMin) studentMin = d;
+      }
+      if (studentMin < bestDist) {
+        bestDist = studentMin;
+        bestStudent = item;
+      }
+    }
+    if (!bestStudent || !Number.isFinite(bestDist) || bestDist > ATT_MAX_FACE_DISTANCE) {
+      return {
+        label: 'unknown',
+        distance: Number.isFinite(bestDist) ? bestDist : 1.0,
+      };
+    }
+    return {
+      label: bestStudent.studentId,
+      distance: bestDist,
+    };
   }
 
   let isScanningFrame = false;
@@ -2405,7 +2481,7 @@
         gamma: pass1Gamma,
         sharpenAmount: 0.7,
       });
-      const detOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.2 });
+      const detOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.25 });
       let detections = await faceapi.detectAllFaces(enhancedCanvas, detOpts).withFaceLandmarks();
       if (!detections.length) {
         enhancedCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
@@ -2427,37 +2503,49 @@
 
       let bestConf = 0;
       let bestName = null;
+      const seenMatchedIds = new Set();
 
       for (const det of detections) {
         drawFacialWireframe(ctx, det.landmarks);
         const box = det.detection.box;
-        if (!attState.faceMatcher) {
+        if (!attState.enrolledFaces || !attState.enrolledFaces.length) {
           drawHudFaceBox(ctx, box, 'scanning', 'Đang quét...', 'CHƯA CÓ DỮ LIỆU KHUÔN MẶT');
           continue;
         }
         const descriptor = await attComputeWebCompatibleDescriptor(enhancedCanvas, det.landmarks);
         if (!descriptor) continue;
-        const match = attState.faceMatcher.findBestMatch(descriptor);
-        if (match.label === 'unknown') {
-          drawHudFaceBox(ctx, box, 'unknown', 'Chưa rõ', `ĐỘ KHỚP THẤP · ${Math.round((1 - match.distance) * 100)}%`);
+        const match = findBestMinDistanceMatch(descriptor);
+        if (match.label === 'unknown' || match.distance > ATT_MAX_FACE_DISTANCE) {
+          const pct = Math.max(0, Math.round((1 - match.distance * 0.65) * 100));
+          drawHudFaceBox(ctx, box, 'unknown', 'Không khớp', `CHƯA ĐĂNG KÝ · ${pct}%`);
         } else {
           const sid = match.label;
-          const meta = attState.descriptorMeta.get(sid.toUpperCase());
-          const conf = Math.min(99.9, Math.max(70, (1 - match.distance) * 100));
+          const sidKey = sid.toUpperCase();
+          seenMatchedIds.add(sidKey);
+          const streak = (attMatchStreaks.get(sidKey) || 0) + 1;
+          attMatchStreaks.set(sidKey, streak);
+
+          const meta = attState.descriptorMeta.get(sidKey);
+          const conf = Math.min(99.9, Math.max(70, (1 - match.distance * 0.7) * 100));
           const confStr = conf.toFixed(1);
           if (conf > bestConf) {
             bestConf = conf;
             bestName = meta?.fullName || sid;
           }
-          drawHudFaceBox(ctx, box, 'matched', meta?.fullName || sid, `${sid} · ${confStr}%`);
+          const verifiedLabel = streak >= ATT_CONFIRM_STREAK ? `${sid} · ${confStr}%` : `XÁC THỰC ${streak}/${ATT_CONFIRM_STREAK} · ${confStr}%`;
+          drawHudFaceBox(ctx, box, streak >= ATT_CONFIRM_STREAK ? 'matched' : 'scanning', meta?.fullName || sid, verifiedLabel);
 
-          if (attState.mode === 'auto') {
-            const st = attState.statusMap.get(sid.toUpperCase());
-            if ((!st || st.status === 'absent') && !attState.inFlightIds.has(sid.toUpperCase())) {
+          if (attState.mode === 'auto' && streak >= ATT_CONFIRM_STREAK) {
+            const st = attState.statusMap.get(sidKey);
+            if ((!st || st.status === 'absent') && !attState.inFlightIds.has(sidKey)) {
               triggerRecordAttendance(sid, meta?.fullName || sid, Number(confStr), 'Lecturer Desktop AI');
             }
           }
         }
+      }
+
+      for (const k of Array.from(attMatchStreaks.keys())) {
+        if (!seenMatchedIds.has(k)) attMatchStreaks.delete(k);
       }
 
       updateBiometricHud(detections.length > 0, bestConf, bestName);
@@ -2572,6 +2660,8 @@
     attState.faceMatcher = null;
     attState.justCheckedId = null;
     attState.paused = false;
+    attMatchStreaks.clear();
+    ensureAudioUnlocked();
 
     document.getElementById('attClassName').textContent = cls ? cls.className : classId;
     document.getElementById('attClassCode').textContent = cls ? cls.joinCode : '';
@@ -2591,24 +2681,57 @@
     startAttCamera();
   }
 
-  function playChimeTone() {
+  let sharedAudioCtx = null;
+  function ensureAudioUnlocked() {
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, ctx.currentTime);
-      osc.frequency.exponentialRampToValueAtTime(1320, ctx.currentTime + 0.12);
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.24);
+      if (!Ctx) return null;
+      if (!sharedAudioCtx) sharedAudioCtx = new Ctx();
+      if (sharedAudioCtx.state === 'suspended') {
+        sharedAudioCtx.resume().catch(() => { });
+      }
+      return sharedAudioCtx;
+    } catch {
+      return null;
+    }
+  }
+  document.addEventListener('pointerdown', ensureAudioUnlocked, { passive: true });
+
+  function playChimeTone() {
+    try {
+      const ctx = ensureAudioUnlocked();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(880, now);
+      osc1.frequency.exponentialRampToValueAtTime(1320, now + 0.14);
+      gain1.gain.setValueAtTime(0.22, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      osc1.connect(gain1);
+      gain1.connect(ctx.destination);
+      osc1.start(now);
+      osc1.stop(now + 0.3);
     } catch {
       // Ignore audio context errors
+    }
+  }
+
+  function speakWithWebSpeech(text) {
+    if (!('speechSynthesis' in window) || !text) return;
+    try {
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'vi-VN';
+      utter.rate = 1.02;
+      utter.volume = 1.0;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const viVoice = voices.find((v) => /vi/i.test(v.lang));
+      if (viVoice) utter.voice = viVoice;
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Ignore speechSynthesis errors
     }
   }
 
@@ -2621,56 +2744,48 @@
     if (res?.base64) {
       try {
         const audio = new Audio(`data:audio/mpeg;base64,${res.base64}`);
-        audio.play().catch(() => { });
+        audio.volume = 1.0;
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => speakWithWebSpeech(res?.text));
+        }
         return;
       } catch {
         // Fallback to speechSynthesis
       }
     }
-    if ('speechSynthesis' in window && res?.text) {
-      const utter = new SpeechSynthesisUtterance(res.text);
-      utter.lang = 'vi-VN';
-      utter.rate = 1.05;
-      window.speechSynthesis.cancel();
-      window.speechSynthesis.speak(utter);
-    }
+    speakWithWebSpeech(res?.text);
   };
 
   window.onAttendanceInit = function (res) {
     if (res?.classId !== attState.classId) return;
     attState.students = Array.isArray(res?.students) ? res.students : [];
-    const logs = Array.isArray(res?.logs) ? res.logs : [];
     const descriptors = Array.isArray(res?.descriptors) ? res.descriptors : [];
-    const today = todayIsoLocal();
 
+    // Start each attendance session fresh (all students begin as absent until scanned in this session)
     attState.statusMap.clear();
-    logs.forEach((log) => {
-      const ts = String(log.timestamp || '');
-      if (ts.includes(today)) {
-        const timePart = ts.split(' ')[0] || ts;
-        attState.statusMap.set(String(log.studentId).toUpperCase(), {
-          status: 'present',
-          time: timePart,
-          confidence: log.confidence || 99,
-        });
-      }
-    });
+    attMatchStreaks.clear();
 
     attState.descriptorMeta.clear();
+    attState.enrolledFaces = [];
     if (typeof faceapi !== 'undefined' && descriptors.length > 0) {
-      const labeled = [];
       descriptors.forEach((item) => {
         if (!Array.isArray(item.descriptors) || !item.descriptors.length) return;
-        const floatList = item.descriptors.map((d) => new Float32Array(d));
-        labeled.push(new faceapi.LabeledFaceDescriptors(item.studentId, floatList));
+        const floatList = item.descriptors
+          .filter((d) => Array.isArray(d) && d.length === 128)
+          .map((d) => new Float32Array(d));
+        if (!floatList.length) return;
+        attState.enrolledFaces.push({
+          studentId: item.studentId,
+          fullName: item.fullName,
+          avatar: item.avatar,
+          descriptors: floatList,
+        });
         attState.descriptorMeta.set(String(item.studentId).toUpperCase(), {
           fullName: item.fullName,
           avatar: item.avatar,
         });
       });
-      attState.faceMatcher = labeled.length ? new faceapi.FaceMatcher(labeled, 0.62) : null;
-    } else {
-      attState.faceMatcher = null;
     }
 
     renderAttendanceUI();
@@ -2684,18 +2799,19 @@
       return;
     }
     const rec = res?.data?.record;
-    const timePart = String(rec?.timestamp || '').split(' ')[0] || new Date().toTimeString().slice(0, 8);
+    const nowLocal = new Date().toTimeString().slice(0, 8);
     attState.statusMap.set(key, {
       status: 'present',
-      time: timePart,
+      time: nowLocal,
       confidence: rec?.confidence || 99,
     });
     attState.justCheckedId = key;
     renderAttendanceUI();
-    if (res?.data?.success) {
-      const name = rec?.studentName || key;
-      showCamMatchPopup(name, rec?.studentId || key, timePart);
-      speakVietnamese(`Đã điểm danh sinh viên ${name}`);
+    if (res?.data?.success || rec) {
+      const meta = attState.descriptorMeta.get(key);
+      const name = rec?.studentName || meta?.fullName || key;
+      showCamMatchPopup(name, rec?.studentId || key, nowLocal);
+      speakVietnamese('Đã điểm danh');
     }
     postMsg({ action: 'dashboard_load_data' });
   };
