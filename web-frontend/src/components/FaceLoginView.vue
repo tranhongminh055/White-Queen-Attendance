@@ -1395,4 +1395,10 @@ onBeforeUnmount(() => {
     height: 440px;
   }
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .fl-page {
+    min-height: 780px;
+  }
+}
 </style>

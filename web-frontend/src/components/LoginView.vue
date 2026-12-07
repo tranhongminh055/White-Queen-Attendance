@@ -979,6 +979,12 @@ function handleForgotPassword() {
   }
 }
 
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-login-split {
+    min-height: 780px;
+  }
+}
+
 .sx-face-modal-backdrop {
   position: fixed;
   inset: 0;

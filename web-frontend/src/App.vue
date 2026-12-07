@@ -356,6 +356,12 @@ onBeforeUnmount(() => {
   background-color: #050608;
 }
 
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .app-layout {
+    min-height: 780px;
+  }
+}
+
 .main-content {
   flex: 1;
 }

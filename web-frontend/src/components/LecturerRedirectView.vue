@@ -597,5 +597,11 @@ function handleLogout() {
   .sx-lec-heading { font-size: 1.65rem; }
   .sx-lec-footer { flex-direction: column; text-align: center; }
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-lec-screen {
+    min-height: 780px;
+  }
+}
 </style>
 

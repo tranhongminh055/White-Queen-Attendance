@@ -1833,4 +1833,9 @@ onBeforeUnmount(() => {
   .sx-cam-stage { grid-template-columns: 1fr; gap: 10px; }
   .sx-side-direction, .sx-side-telemetry { text-align: center; }
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-enroll-page { min-height: 780px; }
+  .sx-enroll-body { min-height: 728px; }
+}
 </style>

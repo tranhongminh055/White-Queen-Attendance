@@ -915,5 +915,11 @@ onMounted(async () => {
   letter-spacing: 0.06em;
   user-select: none;
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-intro-page {
+    min-height: 780px;
+  }
+}
 </style>
 

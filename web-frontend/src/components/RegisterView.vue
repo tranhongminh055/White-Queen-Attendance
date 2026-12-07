@@ -1108,5 +1108,11 @@ async function handleRegisterSubmit() {
     padding: 24px 24px 28px;
   }
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-reg-split {
+    min-height: 820px;
+  }
+}
 </style>
 

@@ -836,5 +836,9 @@ onMounted(async () => {
   .sx-join-form { flex-direction: column; }
   .sx-cards-grid { grid-template-columns: 1fr; }
 }
+
+@media (hover: none) and (pointer: coarse) and (max-aspect-ratio: 1/1) {
+  .sx-classes-page { min-height: 780px; }
+}
 </style>
 
