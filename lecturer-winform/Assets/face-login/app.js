@@ -66,14 +66,71 @@ function setStepState(el, state) {
   else icon.textContent = el === stepSuccess ? '✓' : '•'
 }
 
+let preloadedLecturers = []
+const FACE_LOGIN_MAX_DISTANCE = 0.56
+
+window.onFaceLoginPreload = function (list) {
+  if (!Array.isArray(list)) return
+  preloadedLecturers = list
+    .filter((item) => Array.isArray(item.descriptors) && item.descriptors.length > 0)
+    .map((item) => ({
+      ...item,
+      floatDescriptors: item.descriptors
+        .filter((d) => Array.isArray(d) && d.length === 128)
+        .map((d) => new Float32Array(d))
+    }))
+    .filter((item) => item.floatDescriptors.length > 0)
+}
+
+function matchPreloadedLecturer(liveDescriptor) {
+  if (!preloadedLecturers.length || !window.faceapi) return null
+  const liveVec = liveDescriptor instanceof Float32Array ? liveDescriptor : new Float32Array(liveDescriptor)
+  let best = null
+  let bestDist = Infinity
+  for (const lec of preloadedLecturers) {
+    for (const stored of lec.floatDescriptors) {
+      const d = window.faceapi.euclideanDistance(liveVec, stored)
+      if (d < bestDist) {
+        bestDist = d
+        best = lec
+      }
+    }
+  }
+  if (!best || !Number.isFinite(bestDist) || bestDist > FACE_LOGIN_MAX_DISTANCE) {
+    return { matched: false, distance: Number.isFinite(bestDist) ? bestDist : 1.0 }
+  }
+  const conf = Math.min(99.9, Math.max(76, (1 - bestDist * 0.65) * 100)).toFixed(1)
+  return {
+    matched: true,
+    distance: bestDist,
+    confidence: `${conf}%`,
+    message: `Xác thực thành công (${conf}%)!`,
+    account: {
+      employeeId: best.employeeId,
+      fullName: best.fullName,
+      email: best.email,
+      role: 'lecturer',
+      classId: best.classId
+    }
+  }
+}
+
 async function ensureModels() {
   if (modelsLoaded) return
   if (!window.faceapi) throw new Error('Chưa tải được thư viện face-api')
   await Promise.all([
     window.faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
-    window.faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+    window.faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URL),
     window.faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
   ])
+  // Warm up WebGL shaders once so first face scan runs in <100ms
+  try {
+    const warmOpts = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.22 })
+    await window.faceapi.detectSingleFace(cropCanvas, warmOpts).withFaceLandmarks(true)
+    await window.faceapi.computeFaceDescriptor(cropCanvas)
+  } catch {
+    // Ignore warm-up errors
+  }
   modelsLoaded = true
 }
 
@@ -332,7 +389,7 @@ async function computeWebCompatibleDescriptor(sourceCanvas, landmarks) {
 async function detectWithBacklitFallback() {
   const vw = videoEl.videoWidth || 640
   const vh = videoEl.videoHeight || 480
-  const scale = Math.min(1, 320 / vw)
+  const scale = Math.min(1, 256 / vw)
   const w = Math.max(160, Math.round(vw * scale))
   const h = Math.max(120, Math.round(vh * scale))
 
@@ -341,27 +398,21 @@ async function detectWithBacklitFallback() {
     rawCanvas.height = h
   }
   rawCtx.drawImage(videoEl, 0, 0, w, h)
-  const rawPixels = rawCtx.getImageData(0, 0, w, h).data
-  const stats = measureRoiStats(rawPixels, w, h)
 
-  const opts = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.2 })
-  const pass1Gamma = stats.avgBrightness < 110 ? 0.72 : 0.88
-  let canvas = buildEnhancedPass(rawPixels, w, h, stats, {
-    lowPct: 0.02,
-    highPct: 0.86,
-    gamma: pass1Gamma,
-    sharpenAmount: 0.7
-  })
-  let det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks()
+  const opts = new window.faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.22 })
+  let canvas = rawCanvas
+  let det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks(true)
 
   if (!det) {
+    const rawPixels = rawCtx.getImageData(0, 0, w, h).data
+    const stats = measureRoiStats(rawPixels, w, h)
     canvas = buildEnhancedPass(rawPixels, w, h, stats, {
       lowPct: 0.01,
-      highPct: 0.72,
-      gamma: 0.62,
-      sharpenAmount: 1.15
+      highPct: 0.78,
+      gamma: 0.68,
+      sharpenAmount: 0.85
     })
-    det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks()
+    det = await window.faceapi.detectSingleFace(canvas, opts).withFaceLandmarks(true)
   }
 
   return { det, canvas, tw: w, th: h }
@@ -369,10 +420,11 @@ async function detectWithBacklitFallback() {
 
 async function runFrameCheck() {
   if (!isScanning || isPaused || isDone || waitingBackend || videoEl.readyState < 2) {
-    scheduleScan(250)
+    scheduleScan(80)
     return
   }
 
+  const t0 = performance.now()
   try {
     const { det, canvas, tw, th } = await detectWithBacklitFallback()
 
@@ -382,13 +434,13 @@ async function runFrameCheck() {
       setStepState(stepLiveness, null)
       setStepState(stepMatch, null)
       metaDetect.textContent = 'ĐANG TÌM KHUÔN MẶT...'
-      statusPrompt.textContent = 'Đưa khuôn mặt vào giữa khung quét'
-      scheduleScan(200)
+      statusPrompt.textContent = 'Chỉ cần nhìn vào camera để đăng nhập tức thì'
+      scheduleScan(30)
       return
     }
 
     drawLandmarks(det.landmarks, tw, th)
-    const sec = Math.max(0.2, (performance.now() - detectStartTs) / 1000).toFixed(1)
+    const sec = Math.max(0.1, (performance.now() - detectStartTs) / 1000).toFixed(1)
     setStepState(stepDetect, 'done')
     metaDetect.textContent = `HOÀN TẤT · ${sec}S`
     setStepState(stepLiveness, 'done')
@@ -399,20 +451,74 @@ async function runFrameCheck() {
     metaMatch.textContent = 'ĐANG ĐỐI CHIẾU HỒ SƠ GIẢNG VIÊN'
     accVal.textContent = '99.2%'
     accBar.style.width = '94%'
-    statusPrompt.textContent = 'Đang đối chiếu khuôn mặt với dữ liệu hệ thống...'
+    statusPrompt.textContent = 'Đang đối chiếu khuôn mặt...'
 
     const descriptor = await computeWebCompatibleDescriptor(canvas, det.landmarks)
     if (!descriptor) {
-      scheduleScan(250)
+      scheduleScan(30)
       return
     }
 
+    // Ultra-fast local matching (<1ms) when lecturer descriptors are preloaded!
+    const localMatch = matchPreloadedLecturer(descriptor)
+    if (localMatch) {
+      lastT0 = t0
+      if (localMatch.matched) {
+        handleLoginSuccess(localMatch, true)
+        return
+      }
+      const ms = Math.max(8, Math.round(performance.now() - t0))
+      latencyVal.textContent = `${ms} ms`
+      latencyBar.style.width = `${Math.min(100, Math.round(ms / 3))}%`
+      const pct = Math.max(32, Math.min(82, Math.round((1 - localMatch.distance * 0.65) * 100)))
+      matchPctVal.textContent = `${pct}%`
+      matchPctFill.style.width = `${pct}%`
+      metaMatch.textContent = 'CHƯA KHỚP HỒ SƠ GIẢNG VIÊN'
+      statusPrompt.textContent = 'Nhìn thẳng vào camera...'
+      scheduleScan(30)
+      return
+    }
+
+    // Fallback to backend only if preload hasn't completed yet
     waitingBackend = true
-    lastT0 = performance.now()
+    lastT0 = t0
     sendAction('face_login_submit', { descriptor })
   } catch {
-    scheduleScan(350)
+    scheduleScan(80)
   }
+}
+
+function handleLoginSuccess(result, isInstantLocal = false) {
+  isDone = true
+  isScanning = false
+  const ms = Math.max(8, Math.round(performance.now() - lastT0))
+  latencyVal.textContent = `${ms} ms`
+  latencyBar.style.width = `${Math.min(100, Math.max(12, Math.round(ms / 3)))}%`
+
+  const pct = parseFloat(result.confidence) || 95
+  matchPctVal.textContent = `${pct.toFixed(0)}%`
+  matchPctFill.style.width = `${pct}%`
+  stepMatchPct.textContent = '100%'
+  stepMatchBar.style.width = '100%'
+  setStepState(stepMatch, 'done')
+  setStepState(stepSuccess, 'done')
+  metaMatch.textContent = 'ĐỐI CHIẾU THÀNH CÔNG'
+  metaSuccess.textContent = `ĐÃ XÁC THỰC · ${result.account.fullName.toUpperCase()}`
+  accVal.textContent = `${pct.toFixed(1)}%`
+
+  if (viewportFrame) viewportFrame.classList.add('verified')
+  if (scanBeam) scanBeam.style.display = 'none'
+  if (verifiedName) verifiedName.textContent = `${result.account.fullName} · ${result.account.employeeId}`
+  if (verifiedBanner) verifiedBanner.hidden = false
+  if (statusPrompt) statusPrompt.textContent = result.message || 'Xác thực thành công!'
+
+  setTimeout(() => {
+    if (isInstantLocal) {
+      sendAction('face_login_instant_ok', { account: result.account })
+    } else {
+      sendAction('open_dashboard')
+    }
+  }, 150)
 }
 
 window.onFaceLoginResult = function (result) {
@@ -422,26 +528,7 @@ window.onFaceLoginResult = function (result) {
   latencyBar.style.width = '45%'
 
   if (result.matched && result.account) {
-    isDone = true
-    isScanning = false
-    const pct = parseFloat(result.confidence) || 95
-    matchPctVal.textContent = `${pct.toFixed(0)}%`
-    matchPctFill.style.width = `${pct}%`
-    stepMatchPct.textContent = '100%'
-    stepMatchBar.style.width = '100%'
-    setStepState(stepMatch, 'done')
-    setStepState(stepSuccess, 'done')
-    metaMatch.textContent = 'ĐỐI CHIẾU THÀNH CÔNG'
-    metaSuccess.textContent = `ĐÃ XÁC THỰC · ${result.account.fullName.toUpperCase()}`
-    accVal.textContent = `${pct.toFixed(1)}%`
-
-    viewportFrame.classList.add('verified')
-    scanBeam.style.display = 'none'
-    verifiedName.textContent = `${result.account.fullName} · ${result.account.employeeId}`
-    verifiedBanner.hidden = false
-    statusPrompt.textContent = result.message || 'Xác thực thành công!'
-
-    setTimeout(() => sendAction('open_dashboard'), 1200)
+    handleLoginSuccess(result, false)
     return
   }
 
@@ -451,7 +538,7 @@ window.onFaceLoginResult = function (result) {
   matchPctFill.style.width = `${pct}%`
   metaMatch.textContent = result.message || 'CHƯA KHỚP HỒ SƠ GIẢNG VIÊN'
   statusPrompt.textContent = result.message || 'Chưa khớp dữ liệu khuôn mặt...'
-  scheduleScan(1600)
+  scheduleScan(120)
 }
 
 document.getElementById('btnBack').addEventListener('click', () => sendAction('open_login'))
@@ -484,16 +571,17 @@ document.getElementById('btnRestart').addEventListener('click', () => {
   isPaused = false
   isScanning = true
   waitingBackend = false
-  verifiedBanner.hidden = true
-  viewportFrame.classList.remove('verified')
-  scanBeam.style.display = 'block'
+  if (verifiedBanner) verifiedBanner.hidden = true
+  if (viewportFrame) viewportFrame.classList.remove('verified')
+  if (scanBeam) scanBeam.style.display = 'block'
   setStepState(stepDetect, 'active')
   setStepState(stepLiveness, null)
   setStepState(stepMatch, null)
   setStepState(stepSuccess, null)
   detectStartTs = performance.now()
-  scheduleScan(120)
+  scheduleScan(30)
 })
 
+sendAction('face_login_preload')
 initCamera()
 

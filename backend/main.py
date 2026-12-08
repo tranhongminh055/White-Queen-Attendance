@@ -368,7 +368,7 @@ def health_check():
                 (SELECT COUNT(*) FROM AttendanceLogs) AS AttendanceCount
             """
         )
-        row = cur.fetchone()
+        row = cur.fetchone() or (0, 0, 0, 0)
         return {
             "status": "ok",
             "engine": DB_ENGINE,
@@ -512,8 +512,8 @@ def register_account(payload: RegisterRequest, background_tasks: BackgroundTasks
     pw_hash = hash_password(payload.password)
 
     conn = get_connection()
+    cur = conn.cursor()
     try:
-        cur = conn.cursor()
         conflicts = find_account_conflicts(cur, norm_id, norm_email)
         if conflicts:
             msg = (

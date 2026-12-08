@@ -114,6 +114,32 @@ public sealed class MainForm : Form
                     NavigateTo("face-login/index.html");
                     break;
 
+                case "face_login_preload":
+                    {
+                        var lecJson = await _apiClient.GetLecturerFaceProfilesRawAsync();
+                        await _webView.CoreWebView2.ExecuteScriptAsync($"window.onFaceLoginPreload && window.onFaceLoginPreload({lecJson})");
+                        break;
+                    }
+
+                case "face_login_instant_ok":
+                    {
+                        if (doc.RootElement.TryGetProperty("account", out var accEl))
+                        {
+                            _currentLecturer = new LecturerAccount
+                            {
+                                EmployeeId = accEl.TryGetProperty("employeeId", out var idE) ? idE.GetString() ?? string.Empty : string.Empty,
+                                FullName = accEl.TryGetProperty("fullName", out var fnE) ? fnE.GetString() ?? "Giảng viên" : "Giảng viên",
+                                Email = accEl.TryGetProperty("email", out var emE) ? emE.GetString() ?? string.Empty : string.Empty,
+                                Role = "lecturer",
+                                ClassId = accEl.TryGetProperty("classId", out var clE) ? clE.GetString() ?? "FACULTY" : "FACULTY"
+                            };
+                        }
+                        var instName = Uri.EscapeDataString(_currentLecturer?.FullName ?? "Giảng viên");
+                        var instId = Uri.EscapeDataString(_currentLecturer?.EmployeeId ?? string.Empty);
+                        NavigateTo($"dashboard/index.html?name={instName}&id={instId}");
+                        break;
+                    }
+
                 case "face_login_submit":
                     var desc = Array.Empty<double>();
                     if (doc.RootElement.TryGetProperty("descriptor", out var descEl) && descEl.ValueKind == JsonValueKind.Array)
@@ -121,7 +147,7 @@ public sealed class MainForm : Form
                         desc = descEl.EnumerateArray().Select(x => x.GetDouble()).ToArray();
                     }
 
-                    var faceResult = await _apiClient.FaceLoginLecturerAsync(desc, 0.50);
+                    var faceResult = await _apiClient.FaceLoginLecturerAsync(desc, 0.56);
                     if (faceResult.Matched && faceResult.Account is not null)
                     {
                         _currentLecturer = faceResult.Account;

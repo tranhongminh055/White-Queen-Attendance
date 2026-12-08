@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="vi">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,6 +8,7 @@
   <link rel="stylesheet" href="./styles.css" />
   <script defer src="./face-api.js"></script>
 </head>
+
 <body>
   <div class="fl-page">
     <header class="fl-topbar">
@@ -40,14 +42,6 @@
 
           <video id="faceVideo" autoplay playsinline muted class="fl-video"></video>
           <canvas id="meshCanvas" class="fl-mesh-canvas"></canvas>
-          <div class="fl-grid-overlay"></div>
-
-          <div class="fl-reticle-wrap">
-            <div class="fl-oval-outer"></div>
-            <div class="fl-oval-inner"></div>
-          </div>
-
-          <div class="fl-scan-beam" id="scanBeam"></div>
 
           <div class="fl-hud-top">
             <div class="fl-rec-badge">
@@ -81,7 +75,9 @@
               <div class="fl-mb-label">ĐỘ KHỚP</div>
               <div class="fl-mb-row">
                 <span class="fl-mb-val" id="matchPctVal">0%</span>
-                <div class="fl-mb-bar"><div class="fl-mb-fill" id="matchPctFill"></div></div>
+                <div class="fl-mb-bar">
+                  <div class="fl-mb-fill" id="matchPctFill"></div>
+                </div>
               </div>
             </div>
 
@@ -139,7 +135,9 @@
                   <span class="fl-step-name">Đối chiếu dữ liệu</span>
                   <span class="fl-step-pct" id="stepMatchPct">0%</span>
                 </div>
-                <div class="fl-step-bar"><div class="fl-step-bar-fill" id="stepMatchBar"></div></div>
+                <div class="fl-step-bar">
+                  <div class="fl-step-bar-fill" id="stepMatchBar"></div>
+                </div>
                 <div class="fl-step-meta" id="metaMatch">ĐANG CHỜ...</div>
               </div>
             </div>
@@ -158,13 +156,17 @@
               <span class="fl-m-label">◎ ĐỘ CHÍNH XÁC</span>
               <span class="fl-m-val cyan" id="accVal">--</span>
             </div>
-            <div class="fl-m-bar"><div class="fl-m-fill" id="accBar"></div></div>
+            <div class="fl-m-bar">
+              <div class="fl-m-fill" id="accBar"></div>
+            </div>
 
             <div class="fl-metric-row">
               <span class="fl-m-label">⚡ ĐỘ TRỄ</span>
               <span class="fl-m-val" id="latencyVal">-- ms</span>
             </div>
-            <div class="fl-m-bar"><div class="fl-m-fill subtle" id="latencyBar"></div></div>
+            <div class="fl-m-bar">
+              <div class="fl-m-fill subtle" id="latencyBar"></div>
+            </div>
 
             <div class="fl-metric-row no-bar">
               <span class="fl-m-label">▣ MODEL</span>
@@ -192,5 +194,5 @@
   </div>
   <script src="./app.js"></script>
 </body>
-</html>
 
+</html>

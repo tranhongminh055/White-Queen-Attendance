@@ -762,6 +762,9 @@
           absent: { cls: 'absent', label: 'VẮNG' },
         };
         const stMeta = statusMap[item.status] || statusMap.absent;
+        const emoBadgeHtml = item.emotionIcon
+          ? ` <span class="att-emotion-pill" title="Cảm xúc lúc điểm danh: ${escapeHtml(item.emotionLabel || '')} (${item.emotionScore || 0}%)">${item.emotionIcon} ${escapeHtml(item.emotionLabel || '')}</span>`
+          : '';
 
         return `
           <tr class="hd-row" style="animation-delay:${idx * 28}ms">
@@ -777,7 +780,7 @@
             <td>
               <div class="hd-method">
                 <span class="hd-method-dot ${methodDotCls}"></span>
-                <span>${escapeHtml(methodText)}</span>
+                <span>${escapeHtml(methodText)}</span>${emoBadgeHtml}
               </div>
             </td>
             <td>${confHtml}</td>
@@ -1991,13 +1994,67 @@
   };
 
   // =========================================================
-  // LIVE AI ATTENDANCE CONTROLLER (FIGMA 1:1 + FACE-API.JS)
+  // LIVE AI ATTENDANCE CONTROLLER (ULTRA-FAST <0.1S + EMOTION AI)
   // =========================================================
+  const EMOTION_META = {
+    happy: { key: 'happy', icon: '😄', label: 'Vui vẻ', color: '#34d399' },
+    neutral: { key: 'neutral', icon: '😐', label: 'Bình thường', color: '#38bdf8' },
+    surprised: { key: 'surprised', icon: '😮', label: 'Ngạc nhiên', color: '#fbbf24' },
+    sad: { key: 'sad', icon: '😢', label: 'Buồn', color: '#60a5fa' },
+    angry: { key: 'angry', icon: '😠', label: 'Tức giận', color: '#f87171' },
+    fearful: { key: 'fearful', icon: '😨', label: 'Lo lắng', color: '#c084fc' },
+    disgusted: { key: 'disgusted', icon: '🤢', label: 'Khó chịu', color: '#a3e635' },
+  };
+
+  function parseTopEmotion(expressions) {
+    if (!expressions || typeof expressions !== 'object') {
+      return { ...EMOTION_META.neutral, score: 0 };
+    }
+    let bestKey = 'neutral';
+    let bestVal = -1;
+    for (const key of Object.keys(EMOTION_META)) {
+      const v = Number(expressions[key] || 0);
+      if (v > bestVal) {
+        bestVal = v;
+        bestKey = key;
+      }
+    }
+    const meta = EMOTION_META[bestKey] || EMOTION_META.neutral;
+    return {
+      ...meta,
+      score: Math.round(Math.max(0, Math.min(1, bestVal)) * 100),
+    };
+  }
+
+  function updateEmotionHud(emotion) {
+    const badge = document.getElementById('attLiveEmotionBadge');
+    const iconEl = document.getElementById('attLiveEmotionIcon');
+    const textEl = document.getElementById('attLiveEmotionText');
+    const dock = document.getElementById('attEmotionDock');
+    if (emotion && emotion.score > 0) {
+      if (badge) badge.classList.add('active');
+      if (iconEl) iconEl.textContent = emotion.icon;
+      if (textEl) textEl.textContent = `${emotion.label} · ${emotion.score}%`;
+      if (dock) {
+        dock.querySelectorAll('.emo-chip').forEach((chip) => {
+          chip.classList.toggle('active', chip.getAttribute('data-emo') === emotion.key);
+        });
+      }
+    } else {
+      if (badge) badge.classList.remove('active');
+      if (iconEl) iconEl.textContent = '😐';
+      if (textEl) textEl.textContent = 'Cảm xúc: Đang quét...';
+      if (dock) {
+        dock.querySelectorAll('.emo-chip').forEach((chip) => chip.classList.remove('active'));
+      }
+    }
+  }
+
   const attState = {
     classId: null,
     classObj: null,
     students: [],
-    statusMap: new Map(), // UPPER(id) -> { status: 'present'|'late'|'absent', time: 'HH:MM:SS', confidence: 99.2 }
+    statusMap: new Map(), // UPPER(id) -> { status: 'present'|'late'|'absent', time: 'HH:MM:SS', confidence: 99.2, emotion }
     justCheckedId: null,
     filter: 'all',
     mode: 'auto', // 'auto' | 'manual'
@@ -2011,8 +2068,10 @@
     deviceIndex: 0,
     clockTimer: null,
     scanTimer: null,
+    scanRafId: null,
     inFlightIds: new Set(),
     popupTimer: null,
+    consecutiveMisses: 0,
   };
 
   function todayIsoLocal() {
@@ -2045,6 +2104,10 @@
       clearInterval(attState.scanTimer);
       attState.scanTimer = null;
     }
+    if (attState.scanRafId) {
+      cancelAnimationFrame(attState.scanRafId);
+      attState.scanRafId = null;
+    }
     if (attState.stream) {
       attState.stream.getTracks().forEach((t) => t.stop());
       attState.stream = null;
@@ -2057,6 +2120,7 @@
       ctx && ctx.clearRect(0, 0, canvas.width, canvas.height);
     }
     attState.scanning = false;
+    updateEmotionHud(null);
     document.getElementById('attCameraShell')?.classList.remove('scanning');
   }
 
@@ -2069,9 +2133,17 @@
     const modelUrl = 'https://app.whitequeen.local/models';
     await Promise.all([
       faceapi.nets.tinyFaceDetector.loadFromUri(modelUrl),
-      faceapi.nets.faceLandmark68Net.loadFromUri(modelUrl),
+      faceapi.nets.faceLandmark68TinyNet.loadFromUri(modelUrl),
       faceapi.nets.faceRecognitionNet.loadFromUri(modelUrl),
+      faceapi.nets.faceExpressionNet.loadFromUri(modelUrl),
     ]);
+    try {
+      const warmOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.25 });
+      await faceapi.detectAllFaces(attCropCanvas, warmOpts).withFaceLandmarks(true).withFaceExpressions();
+      await faceapi.computeFaceDescriptor(attCropCanvas);
+    } catch {
+      // Ignore warm-up errors
+    }
     attState.modelsLoaded = true;
     return true;
   }
@@ -2111,6 +2183,16 @@
     }
   }
 
+  function scheduleNextAttTick() {
+    if (!attState.scanning) return;
+    if (attState.scanRafId) cancelAnimationFrame(attState.scanRafId);
+    attState.scanRafId = requestAnimationFrame(async () => {
+      attState.scanRafId = null;
+      await runFaceScanTick();
+      if (attState.scanning) scheduleNextAttTick();
+    });
+  }
+
   function setAttScanning(active) {
     attState.scanning = active && !attState.paused;
     const shell = document.getElementById('attCameraShell');
@@ -2122,12 +2204,11 @@
     if (attState.scanning) {
       shell.classList.add('scanning');
       pill.classList.remove('paused');
-      pillText.textContent = 'AI ĐANG QUÉT TRỰC TIẾP';
+      pillText.textContent = 'AI QUÉT SIÊU TỐC (<0.1S)';
       btnMain.textContent = '⏹ Dừng quét';
       btnPause.textContent = '⏸ Tạm dừng';
-      if (!attState.scanTimer) {
-        attState.scanTimer = setInterval(runFaceScanTick, 240);
-      }
+      attState.consecutiveMisses = 0;
+      scheduleNextAttTick();
     } else {
       shell.classList.remove('scanning');
       pill.classList.add('paused');
@@ -2138,6 +2219,11 @@
         clearInterval(attState.scanTimer);
         attState.scanTimer = null;
       }
+      if (attState.scanRafId) {
+        cancelAnimationFrame(attState.scanRafId);
+        attState.scanRafId = null;
+      }
+      updateEmotionHud(null);
       const canvas = document.getElementById('attOverlayCanvas');
       const ctx = canvas?.getContext('2d');
       ctx && ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -2242,7 +2328,7 @@
     ctx.restore();
   }
 
-  function updateBiometricHud(hasFace, bestConf, matchedName) {
+  function updateBiometricHud(hasFace, bestConf, matchedName, topEmotion) {
     const s1 = document.getElementById('attStep1');
     const s2 = document.getElementById('attStep2');
     const s3 = document.getElementById('attStep3');
@@ -2250,21 +2336,23 @@
     const confVal = document.getElementById('attHudConfVal');
     const confFill = document.getElementById('attHudConfFill');
     const confSub = document.getElementById('attHudConfSub');
-    const callout = document.getElementById('attOvalCalloutText');
+
+    updateEmotionHud(hasFace ? topEmotion : null);
 
     if (hasFace) {
       s1?.classList.add('done');
       document.getElementById('attStep1Sub').textContent = 'HOÀN TẤT · 68 ĐIỂM';
       s2?.classList.add('done');
-      document.getElementById('attStep2Sub').textContent = 'HOÀN TẤT · NGƯỜI THẬT';
+      document.getElementById('attStep2Sub').textContent = topEmotion
+        ? `${topEmotion.icon} ${topEmotion.label.toUpperCase()} (${topEmotion.score}%)`
+        : 'HOÀN TẤT · NGƯỜI THẬT';
       s3?.classList.add('active');
-      callout.textContent = matchedName ? `ĐÃ KHỚP · ${matchedName.toUpperCase()}` : 'ĐANG QUÉT · 68 ĐIỂM';
 
       if (bestConf > 0) {
         const pct = Math.round(bestConf);
         confVal.textContent = `${pct}%`;
         confFill.style.width = `${pct}%`;
-        confSub.textContent = pct >= 85 ? 'TIN CẬY: RẤT CAO' : 'ĐANG ĐỐI CHIẾU...';
+        confSub.textContent = pct >= 80 ? 'TIN CẬY: RẤT CAO' : 'ĐANG ĐỐI CHIẾU...';
         s4?.classList.toggle('done', Boolean(matchedName));
         document.getElementById('attStep4Sub').textContent = matchedName ? `ĐÃ ĐIỂM DANH · ${matchedName}` : 'ĐANG CHỜ KHỚP';
       } else {
@@ -2282,7 +2370,6 @@
       confVal.textContent = '--%';
       confFill.style.width = '0%';
       confSub.textContent = 'ĐANG CHỜ KHUÔN MẶT';
-      callout.textContent = 'ĐANG QUÉT · 68 ĐIỂM';
     }
   }
 
@@ -2421,9 +2508,10 @@
     return await faceapi.computeFaceDescriptor(attCropCanvas);
   }
 
-  const ATT_MAX_FACE_DISTANCE = 0.48;
-  const ATT_CONFIRM_STREAK = 2;
+  const ATT_MAX_FACE_DISTANCE = 0.56;
+  const ATT_CONFIRM_STREAK = 1;
   const attMatchStreaks = new Map();
+  const ATT_FAST_DET_OPTS = () => new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.22 });
 
   function findBestMinDistanceMatch(liveDescriptor) {
     const list = attState.enrolledFaces || [];
@@ -2464,33 +2552,39 @@
     try {
       const vw = video.videoWidth || 640;
       const vh = video.videoHeight || 480;
-      const tw = Math.min(480, vw);
+      const tw = Math.min(256, vw);
       const th = Math.round((vh / vw) * tw);
       if (attRawCanvas.width !== tw || attRawCanvas.height !== th) {
         attRawCanvas.width = tw;
         attRawCanvas.height = th;
       }
       attRawCtx.drawImage(video, 0, 0, tw, th);
-      const rawPixels = attRawCtx.getImageData(0, 0, tw, th).data;
-      const stats = attMeasureRoiStats(rawPixels, tw, th);
 
-      const pass1Gamma = stats.avgBrightness < 110 ? 0.72 : 0.88;
-      let enhancedCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
-        lowPct: 0.02,
-        highPct: 0.86,
-        gamma: pass1Gamma,
-        sharpenAmount: 0.7,
-      });
-      const detOpts = new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.25 });
-      let detections = await faceapi.detectAllFaces(enhancedCanvas, detOpts).withFaceLandmarks();
+      const detOpts = ATT_FAST_DET_OPTS();
+      let sourceCanvas = attRawCanvas;
+      let detections = await faceapi
+        .detectAllFaces(sourceCanvas, detOpts)
+        .withFaceLandmarks(true)
+        .withFaceExpressions();
+
       if (!detections.length) {
-        enhancedCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
-          lowPct: 0.01,
-          highPct: 0.72,
-          gamma: 0.62,
-          sharpenAmount: 1.15,
-        });
-        detections = await faceapi.detectAllFaces(enhancedCanvas, detOpts).withFaceLandmarks();
+        attState.consecutiveMisses++;
+        if (attState.consecutiveMisses % 3 === 0) {
+          const rawPixels = attRawCtx.getImageData(0, 0, tw, th).data;
+          const stats = attMeasureRoiStats(rawPixels, tw, th);
+          sourceCanvas = attBuildEnhancedPass(rawPixels, tw, th, stats, {
+            lowPct: 0.01,
+            highPct: 0.78,
+            gamma: 0.68,
+            sharpenAmount: 0.85,
+          });
+          detections = await faceapi
+            .detectAllFaces(sourceCanvas, detOpts)
+            .withFaceLandmarks(true)
+            .withFaceExpressions();
+        }
+      } else {
+        attState.consecutiveMisses = 0;
       }
 
       if (canvas.width !== tw || canvas.height !== th) {
@@ -2503,21 +2597,21 @@
 
       let bestConf = 0;
       let bestName = null;
+      let primaryEmotion = null;
       const seenMatchedIds = new Set();
 
       for (const det of detections) {
-        drawFacialWireframe(ctx, det.landmarks);
-        const box = det.detection.box;
+        const emotion = parseTopEmotion(det.expressions);
+        if (!primaryEmotion) primaryEmotion = emotion;
+
         if (!attState.enrolledFaces || !attState.enrolledFaces.length) {
-          drawHudFaceBox(ctx, box, 'scanning', 'Đang quét...', 'CHƯA CÓ DỮ LIỆU KHUÔN MẶT');
           continue;
         }
-        const descriptor = await attComputeWebCompatibleDescriptor(enhancedCanvas, det.landmarks);
+        const descriptor = await attComputeWebCompatibleDescriptor(sourceCanvas, det.landmarks);
         if (!descriptor) continue;
         const match = findBestMinDistanceMatch(descriptor);
         if (match.label === 'unknown' || match.distance > ATT_MAX_FACE_DISTANCE) {
-          const pct = Math.max(0, Math.round((1 - match.distance * 0.65) * 100));
-          drawHudFaceBox(ctx, box, 'unknown', 'Không khớp', `CHƯA ĐĂNG KÝ · ${pct}%`);
+          continue;
         } else {
           const sid = match.label;
           const sidKey = sid.toUpperCase();
@@ -2526,19 +2620,30 @@
           attMatchStreaks.set(sidKey, streak);
 
           const meta = attState.descriptorMeta.get(sidKey);
-          const conf = Math.min(99.9, Math.max(70, (1 - match.distance * 0.7) * 100));
+          const fullName = meta?.fullName || sid;
+          const conf = Math.min(99.9, Math.max(72, (1 - match.distance * 0.65) * 100));
           const confStr = conf.toFixed(1);
           if (conf > bestConf) {
             bestConf = conf;
-            bestName = meta?.fullName || sid;
+            bestName = fullName;
+            primaryEmotion = emotion;
           }
-          const verifiedLabel = streak >= ATT_CONFIRM_STREAK ? `${sid} · ${confStr}%` : `XÁC THỰC ${streak}/${ATT_CONFIRM_STREAK} · ${confStr}%`;
-          drawHudFaceBox(ctx, box, streak >= ATT_CONFIRM_STREAK ? 'matched' : 'scanning', meta?.fullName || sid, verifiedLabel);
 
           if (attState.mode === 'auto' && streak >= ATT_CONFIRM_STREAK) {
             const st = attState.statusMap.get(sidKey);
             if ((!st || st.status === 'absent') && !attState.inFlightIds.has(sidKey)) {
-              triggerRecordAttendance(sid, meta?.fullName || sid, Number(confStr), 'Lecturer Desktop AI');
+              const nowLocal = new Date().toTimeString().slice(0, 8);
+              attState.statusMap.set(sidKey, {
+                status: 'present',
+                time: nowLocal,
+                confidence: Number(confStr),
+                emotion,
+              });
+              attState.justCheckedId = sidKey;
+              renderAttendanceUI();
+              showCamMatchPopup(fullName, sid, nowLocal, emotion);
+              speakVietnamese('Đã điểm danh');
+              triggerRecordAttendance(sid, fullName, Number(confStr), 'Lecturer Desktop AI', emotion);
             }
           }
         }
@@ -2548,9 +2653,10 @@
         if (!seenMatchedIds.has(k)) attMatchStreaks.delete(k);
       }
 
-      updateBiometricHud(detections.length > 0, bestConf, bestName);
+      updateBiometricHud(detections.length > 0, bestConf, bestName, primaryEmotion);
       const elapsed = Math.round(performance.now() - t0);
-      document.getElementById('attLatencyVal').textContent = `${elapsed} ms`;
+      const latEl = document.getElementById('attLatencyVal');
+      if (latEl) latEl.textContent = `${elapsed} ms`;
     } catch {
       // Skip transient frame error
     } finally {
@@ -2558,11 +2664,12 @@
     }
   }
 
-  function triggerRecordAttendance(studentId, fullName, confidence, device) {
+  function triggerRecordAttendance(studentId, fullName, confidence, device, emotion = null) {
     const key = studentId.toUpperCase();
     if (attState.inFlightIds.has(key)) return;
     attState.inFlightIds.add(key);
     const meta = attState.descriptorMeta.get(key);
+    const deviceTag = emotion ? `${device} · ${emotion.icon} ${emotion.label}` : device;
     postMsg({
       action: 'attendance_record',
       studentId,
@@ -2570,17 +2677,20 @@
       classId: attState.classId,
       confidence,
       avatar: meta?.avatar || null,
-      device,
+      device: deviceTag,
     });
   }
 
-  function showCamMatchPopup(fullName, studentId, timeText) {
+  function showCamMatchPopup(fullName, studentId, timeText, emotion = null) {
     const toast = document.getElementById('attMatchToast');
+    const emojiEl = document.getElementById('attMatchEmoji');
+    if (emojiEl) emojiEl.textContent = emotion?.icon || '✓';
     document.getElementById('attMatchTitle').textContent = `${fullName} — Điểm danh thành công`;
-    document.getElementById('attMatchSub').textContent = `MSSV ${studentId} · ${timeText}`;
+    const emoText = emotion ? ` · ${emotion.icon} ${emotion.label}` : '';
+    document.getElementById('attMatchSub').textContent = `MSSV ${studentId} · ${timeText}${emoText}`;
     toast.classList.add('show');
     if (attState.popupTimer) clearTimeout(attState.popupTimer);
-    attState.popupTimer = setTimeout(() => toast.classList.remove('show'), 3600);
+    attState.popupTimer = setTimeout(() => toast.classList.remove('show'), 3200);
   }
 
   function renderAttendanceUI() {
@@ -2632,6 +2742,9 @@
           ? `<img src="${escapeHtml(st.avatar)}" class="att-st-avatar" alt="" />`
           : `<div class="att-st-avatar">${escapeHtml(initials || 'SV')}</div>`;
         const flashClass = attState.justCheckedId === key ? 'just-checked' : '';
+        const emoHtml = isPresent && rec.emotion?.icon
+          ? `<span class="att-emotion-pill" title="Cảm xúc: ${escapeHtml(rec.emotion.label)} (${rec.emotion.score || 0}%)">${rec.emotion.icon} ${escapeHtml(rec.emotion.label)}</span>`
+          : '';
         return `
           <div class="att-student-row ${isPresent ? 'is-present' : ''} ${flashClass}">
             <div class="att-st-left">
@@ -2642,6 +2755,7 @@
               </div>
             </div>
             <div class="att-st-actions">
+              ${emoHtml}
               <span class="att-status-pill ${rec.status}">${badgeLabel}</span>
             </div>
           </div>
@@ -2794,24 +2908,29 @@
   window.onAttendanceRecorded = function (res) {
     const key = String(res?.studentId || '').toUpperCase();
     attState.inFlightIds.delete(key);
+    const existing = attState.statusMap.get(key);
     if (!res?.ok) {
-      showToast('Không thể lưu điểm danh lên máy chủ.', 'error');
+      showToast('Chưa đồng bộ được lên máy chủ (đã giữ trạng thái cục bộ).', 'error');
       return;
     }
     const rec = res?.data?.record;
-    const nowLocal = new Date().toTimeString().slice(0, 8);
+    const nowLocal = existing?.time || new Date().toTimeString().slice(0, 8);
+    const alreadyOptimistic = Boolean(existing && existing.status === 'present');
     attState.statusMap.set(key, {
       status: 'present',
       time: nowLocal,
-      confidence: rec?.confidence || 99,
+      confidence: rec?.confidence || existing?.confidence || 99,
+      emotion: existing?.emotion || null,
     });
-    attState.justCheckedId = key;
-    renderAttendanceUI();
-    if (res?.data?.success || rec) {
-      const meta = attState.descriptorMeta.get(key);
-      const name = rec?.studentName || meta?.fullName || key;
-      showCamMatchPopup(name, rec?.studentId || key, nowLocal);
-      speakVietnamese('Đã điểm danh');
+    if (!alreadyOptimistic) {
+      attState.justCheckedId = key;
+      renderAttendanceUI();
+      if (res?.data?.success || rec) {
+        const meta = attState.descriptorMeta.get(key);
+        const name = rec?.studentName || meta?.fullName || key;
+        showCamMatchPopup(name, rec?.studentId || key, nowLocal, existing?.emotion || null);
+        speakVietnamese('Đã điểm danh');
+      }
     }
     postMsg({ action: 'dashboard_load_data' });
   };
@@ -2887,6 +3006,10 @@
         fullName: st.fullName,
         status: rec.status,
         time: rec.time || '',
+        emotion: rec.emotion?.key || null,
+        emotionIcon: rec.emotion?.icon || '',
+        emotionLabel: rec.emotion?.label || '',
+        emotionScore: rec.emotion?.score || 0,
       };
     });
     const totalStudents = attState.students.length;

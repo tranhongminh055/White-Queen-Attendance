@@ -190,7 +190,7 @@ if DB_ENGINE == "postgresql":
             )
         return _pg_pool
 
-    def get_connection(database: str | None = None) -> PgPooledConnection:
+    def get_connection(database: str | None = None) -> Any:
         pool = _get_pg_pool()
         raw_conn = pool.getconn(timeout=float(DB_CONNECT_TIMEOUT))
         return PgPooledConnection(raw_conn, pool)
@@ -199,7 +199,8 @@ if DB_ENGINE == "postgresql":
         """Applies PostgreSQL schema and indexes idempotently."""
         schema_path = Path(__file__).resolve().parent / "pg_schema.sql"
         ddl_sql = schema_path.read_text(encoding="utf-8")
-        conn = get_connection()
+        pool = _get_pg_pool()
+        conn = PgPooledConnection(pool.getconn(timeout=float(DB_CONNECT_TIMEOUT)), pool)
         try:
             # psycopg execute() handles multi-statement SQL scripts when no params are passed
             raw_cur = conn._raw.cursor()
@@ -302,7 +303,7 @@ else:
 
     _app_pool = SqlServerPool(SQLSERVER_DB, DB_POOL_SIZE)
 
-    def get_connection(database: str | None = None):
+    def get_connection(database: str | None = None) -> Any:
         if database is None or database == SQLSERVER_DB:
             return _app_pool.acquire()
         return pyodbc.connect(build_conn_str(database), autocommit=False)

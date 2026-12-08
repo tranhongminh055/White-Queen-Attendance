@@ -49,15 +49,75 @@ public sealed class ApiClient
         Timeout = TimeSpan.FromSeconds(45)
     };
 
+    private string? _cachedLecturerFacesJson;
+    private DateTime _cachedLecturerFacesAt = DateTime.MinValue;
+
     public async Task WarmUpAsync()
     {
         try
         {
-            await _http.GetAsync("/api/health");
+            await Task.WhenAll(
+                _http.GetAsync("/api/health"),
+                GetLecturerFaceProfilesRawAsync(forceRefresh: true)
+            );
         }
         catch
         {
             // Ignore warm-up failure
+        }
+    }
+
+    public async Task<string> GetLecturerFaceProfilesRawAsync(bool forceRefresh = false)
+    {
+        if (!forceRefresh && !string.IsNullOrEmpty(_cachedLecturerFacesJson)
+            && (DateTime.UtcNow - _cachedLecturerFacesAt).TotalMinutes < 5)
+        {
+            return _cachedLecturerFacesJson;
+        }
+        try
+        {
+            var resp = await _http.GetAsync("/api/students");
+            if (!resp.IsSuccessStatusCode)
+            {
+                return _cachedLecturerFacesJson ?? "[]";
+            }
+            var body = await resp.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return _cachedLecturerFacesJson ?? "[]";
+            }
+            var lecturers = new List<object>();
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var role = item.TryGetProperty("role", out var rEl) ? rEl.GetString() ?? "student" : "student";
+                if (!string.Equals(role, "lecturer", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!item.TryGetProperty("descriptors", out var dEl) || dEl.ValueKind != JsonValueKind.Array || dEl.GetArrayLength() == 0) continue;
+
+                var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? string.Empty : string.Empty;
+                var name = item.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? string.Empty : string.Empty;
+                var email = item.TryGetProperty("email", out var eEl) ? eEl.GetString() ?? string.Empty : string.Empty;
+                var classId = item.TryGetProperty("classId", out var cEl) ? cEl.GetString() ?? "FACULTY" : "FACULTY";
+                var descriptors = JsonSerializer.Deserialize<double[][]>(dEl.GetRawText()) ?? Array.Empty<double[]>();
+                if (descriptors.Length == 0) continue;
+
+                lecturers.Add(new
+                {
+                    employeeId = id,
+                    fullName = name,
+                    email,
+                    role = "lecturer",
+                    classId,
+                    descriptors
+                });
+            }
+            _cachedLecturerFacesJson = JsonSerializer.Serialize(lecturers);
+            _cachedLecturerFacesAt = DateTime.UtcNow;
+            return _cachedLecturerFacesJson;
+        }
+        catch
+        {
+            return _cachedLecturerFacesJson ?? "[]";
         }
     }
 
